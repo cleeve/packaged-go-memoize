@@ -42,9 +42,8 @@ type entry[V any] struct {
 	fetchedAt time.Time
 	expiresAt time.Time
 
-	// With WithStaleOnError, an error entry keeps the last good value and the
-	// end of that value's maxTTL, so callers can be served it instead.
-	staleValue V
+	// staleUntil is set only on an error entry holding a stale value: the end
+	// of that value's maxTTL. expiresAt is when the cached error expires.
 	staleUntil time.Time
 }
 
@@ -55,7 +54,7 @@ func (e entry[V]) servable(now time.Time) (V, time.Time, bool) {
 		return e.value, e.expiresAt, true
 	}
 	if e.err != nil && now.Before(e.staleUntil) {
-		return e.staleValue, e.staleUntil, true
+		return e.value, e.staleUntil, true
 	}
 	var zero V
 	return zero, time.Time{}, false
@@ -518,7 +517,7 @@ func (m *Memoizer[K, V, P]) fetch(ctx context.Context, key K, params P, c *call[
 	if cacheable && valid {
 		if !hasCurrentEntry || !currentEntry.fetchedAt.After(c.startedAt) {
 			if serveStale {
-				ent.staleValue, ent.staleUntil = stale, staleUntil
+				ent.value, ent.staleUntil = stale, staleUntil
 			}
 			m.entries[key] = ent
 			cached = true
