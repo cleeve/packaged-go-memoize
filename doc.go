@@ -49,6 +49,11 @@
 // memoize.WithErrorTTL(err, ttl). Unwrapped errors use the configured maximum
 // error TTL.
 //
+// By default a failed refresh returns the error and caches it in place of the
+// previous value. WithExtendOnError(ttl) instead keeps the previous value fresh
+// for ttl, as long as it is within its maximum TTL. That backs off a failing
+// source without callers seeing the error.
+//
 // Expired entries are removed by a background cleanup process. Call Close when
 // a Memoizer is no longer needed to stop that process.
 package memoize

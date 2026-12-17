@@ -7,13 +7,14 @@ import (
 )
 
 type options struct {
-	minTTL          time.Duration // minTTL is the period after a successful fetch where cached values are returned
-	maxTTL          time.Duration // maxTTL is the hard lifetime for successful cached values
-	maxResponseTime time.Duration // maxResponseTime is how long Get waits for a refresh before returning a stale cached value
-	hardTimeout     time.Duration // hardTimeout is the maximum time a source call may run before its context is cancelled
-	maxErrorTTL     time.Duration // maxErrorTTL is the default and upper bound TTL for cached errors
-	cleanupInterval time.Duration // cleanupInterval is how frequently expired entries are removed from memory. A non-positive interval disables background cleanup.
-	debugLogger     *zap.Logger   // debugLogger receives structured trace events when configured.
+	minTTL           time.Duration // minTTL is the period after a successful fetch where cached values are returned
+	maxTTL           time.Duration // maxTTL is the hard lifetime for successful cached values
+	maxResponseTime  time.Duration // maxResponseTime is how long Get waits for a refresh before returning a stale cached value
+	hardTimeout      time.Duration // hardTimeout is the maximum time a source call may run before its context is cancelled
+	maxErrorTTL      time.Duration // maxErrorTTL is the default and upper bound TTL for cached errors
+	cleanupInterval  time.Duration // cleanupInterval is how frequently expired entries are removed from memory. A non-positive interval disables background cleanup.
+	debugLogger      *zap.Logger   // debugLogger receives structured trace events when configured.
+	extendOnErrorTTL time.Duration // extendOnErrorTTL keeps a cached value fresh for this long when its refresh fails. Non-positive disables.
 }
 
 func defaultOptions() options {
@@ -81,5 +82,24 @@ func WithCleanupInterval(interval time.Duration) Option {
 func WithDebugging(logger *zap.Logger) Option {
 	return func(o *options) {
 		o.debugLogger = logger
+	}
+}
+
+// WithExtendOnError keeps the cached value when a refresh fails, as long as
+// that value has not passed its maximum TTL. The value is treated as fresh for
+// ttl: callers get it with no error, and the source is not called again until
+// ttl has passed, which backs off a struggling backend. The maximum TTL is
+// pushed out if needed to cover ttl, so a value can outlive its original
+// maximum TTL while refreshes keep failing.
+//
+// Cancellation does not count as a failure. Any other error, including
+// ErrTimeout, extends the value. When there is no usable value to extend, the
+// error is returned and cached as normal.
+//
+// A non-positive ttl, the default, disables this: a failed refresh returns the
+// error and caches it in place of the previous value.
+func WithExtendOnError(ttl time.Duration) Option {
+	return func(o *options) {
+		o.extendOnErrorTTL = ttl
 	}
 }
