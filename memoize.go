@@ -41,6 +41,11 @@ type entry[V any] struct {
 	err       error
 	fetchedAt time.Time
 	expiresAt time.Time
+
+	// nextRefreshAt is when Get starts refreshing this value. Before it, the
+	// value is returned without calling the source. It's fetchedAt + minTTL,
+	// or later after WithExtendOnError.
+	nextRefreshAt time.Time
 }
 
 type call[V any] struct {
@@ -376,7 +381,7 @@ func (m *Memoizer[K, V, P]) cleanupExpiredCallsLocked(now time.Time) int {
 }
 
 func (m *Memoizer[K, V, P]) entryWithinMinimumTTL(ent entry[V], now time.Time) bool {
-	return ent.err == nil && now.Before(ent.fetchedAt.Add(m.opts.minTTL))
+	return ent.err == nil && now.Before(ent.nextRefreshAt)
 }
 
 func (m *Memoizer[K, V, P]) entryExpired(ent entry[V], now time.Time) bool {
@@ -465,18 +470,34 @@ func (m *Memoizer[K, V, P]) fetch(ctx context.Context, key K, params P, c *call[
 
 	m.mu.Lock()
 	cached := false
+	extended := false
 	closed := m.isClosed
 	currentVersion := m.versions[key]
 	currentClearGen := m.clearGen
-	if cacheable && !m.isClosed && c.version == m.versions[key] && c.clearGen == m.clearGen {
-		currentEntry, hasCurrentEntry := m.entries[key]
-		if !hasCurrentEntry || !currentEntry.fetchedAt.After(c.startedAt) {
-			m.entries[key] = ent
-			cached = true
-		}
-	}
 	c.value = value
 	c.err = err
+	if !m.isClosed && c.version == m.versions[key] && c.clearGen == m.clearGen {
+		currentEntry, hasCurrentEntry := m.entries[key]
+		if !hasCurrentEntry || !currentEntry.fetchedAt.After(c.startedAt) {
+			if m.shouldExtendOnError(currentEntry, hasCurrentEntry, err, now) {
+				// Keep the current value and don't refresh it again until the
+				// backoff ends: callers get the value, the source gets a rest.
+				// Keep the value usable for a further ttl after that, so the
+				// retry still has a value to extend if it fails too. Repeated
+				// failures keep pushing expiresAt until a refresh succeeds.
+				currentEntry.nextRefreshAt = now.Add(m.opts.extendOnErrorTTL)
+				if minExpiry := currentEntry.nextRefreshAt.Add(m.opts.extendOnErrorTTL); currentEntry.expiresAt.Before(minExpiry) {
+					currentEntry.expiresAt = minExpiry
+				}
+				m.entries[key] = currentEntry
+				c.value, c.err = currentEntry.value, nil
+				extended = true
+			} else if cacheable {
+				m.entries[key] = ent
+				cached = true
+			}
+		}
+	}
 	if current, ok := m.calls[key]; ok && current == c {
 		delete(m.calls, key)
 	}
@@ -487,12 +508,25 @@ func (m *Memoizer[K, V, P]) fetch(ctx context.Context, key K, params P, c *call[
 		zap.Bool("cached", cached),
 		zap.Bool("cacheable", cacheable),
 		zap.Bool("closed", closed),
+		zap.Bool("extended_on_error", extended),
 		zap.Uint64("call_version", c.version),
 		zap.Uint64("current_version", currentVersion),
 		zap.Uint64("call_clear_generation", c.clearGen),
 		zap.Uint64("current_clear_generation", currentClearGen),
 		zap.Error(err),
 	)
+}
+
+// shouldExtendOnError reports whether a failed refresh should extend the
+// current value (WithExtendOnError) rather than return or cache the error.
+// The value must still be usable. Cancellation is not a backend failure.
+func (m *Memoizer[K, V, P]) shouldExtendOnError(current entry[V], hasCurrent bool, err error, now time.Time) bool {
+	return err != nil &&
+		m.opts.extendOnErrorTTL > 0 &&
+		!errors.Is(err, context.Canceled) &&
+		hasCurrent &&
+		current.err == nil &&
+		now.Before(current.expiresAt)
 }
 
 func (m *Memoizer[K, V, P]) cleanupVersionLocked(key K) {
@@ -508,9 +542,10 @@ func (m *Memoizer[K, V, P]) cleanupVersionLocked(key K) {
 func (m *Memoizer[K, V, P]) entryForResult(value V, err error, now time.Time) (entry[V], bool) {
 	if err == nil {
 		return entry[V]{
-			value:     value,
-			fetchedAt: now,
-			expiresAt: now.Add(m.opts.maxTTL),
+			value:         value,
+			fetchedAt:     now,
+			expiresAt:     now.Add(m.opts.maxTTL),
+			nextRefreshAt: now.Add(m.opts.minTTL),
 		}, true
 	}
 	if errors.Is(err, ErrTimeout) || errors.Is(err, context.Canceled) {

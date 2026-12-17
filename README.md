@@ -93,6 +93,7 @@ cache := memoize.NewKeyed[string, User](loadUser,
 | `WithHardTimeout` | `10s` | Maximum time a source call may run before its context is cancelled. Non-positive disables the bound. |
 | `WithMaximumErrorTTL` | `1m` | Default and upper bound TTL for cached errors (see below). |
 | `WithCleanupInterval` | `10m` | How often the background goroutine evicts expired entries. Non-positive disables background cleanup; call `Cleanup()` manually if needed. |
+| `WithExtendOnError` | off | When a refresh fails, keep the cached value fresh for this long instead of returning the error (see below). |
 | `WithDebugging` | off | Attach a `*zap.Logger` for debug-level trace events. |
 
 ## Params
@@ -146,6 +147,32 @@ func loadUser(ctx context.Context, id string) (User, error) {
 ```
 
 While a cached error is live, `Get` returns it without calling the source.
+
+### Extending the value on error
+
+By default, a failed refresh returns the error and caches it in place of the
+previous value. `WithExtendOnError(ttl)` keeps the previous value instead:
+
+```go
+cache := memoize.NewKeyed[string, *rsa.PublicKey](fetchKey,
+    memoize.WithMinimumTTL(24*time.Hour),
+    memoize.WithMaximumTTL(48*time.Hour),
+    memoize.WithExtendOnError(time.Minute),
+)
+```
+
+- If a refresh fails while the cached value is within `maxTTL`, callers get
+  that value with no error. It's treated as fresh for `ttl`, so the source
+  isn't called again until then. That backs off a struggling backend.
+- If needed, the expiry is pushed out to a further `ttl` past the next
+  refresh, so that refresh can extend the value again if it fails too. While
+  refreshes keep failing, the value is served past its original `maxTTL`
+  until one succeeds, as long as a `Get` arrives at least once every `ttl`.
+  A key with no requests for longer than that still expires. Only use this
+  where a stale value is better than an error.
+- Any error except cancellation counts as a failure, including `ErrTimeout`.
+- With no usable value (a cold miss, past `maxTTL`, or after `Delete` or
+  `Clear`), the error is returned and cached as normal.
 
 ## Cache control
 
