@@ -93,6 +93,7 @@ cache := memoize.NewKeyed[string, User](loadUser,
 | `WithHardTimeout` | `10s` | Maximum time a source call may run before its context is cancelled. Non-positive disables the bound. |
 | `WithMaximumErrorTTL` | `1m` | Default and upper bound TTL for cached errors (see below). |
 | `WithCleanupInterval` | `10m` | How often the background goroutine evicts expired entries. Non-positive disables background cleanup; call `Cleanup()` manually if needed. |
+| `WithStaleOnError` | off | When a refresh fails, serve the stale value until `maxTTL` instead of the error (see below). |
 | `WithDebugging` | off | Attach a `*zap.Logger` for debug-level trace events. |
 
 ## Params
@@ -146,6 +147,28 @@ func loadUser(ctx context.Context, id string) (User, error) {
 ```
 
 While a cached error is live, `Get` returns it without calling the source.
+
+### Serving stale values on refresh errors
+
+By default a refresh error replaces the cached value, even if that value was
+still within `maxTTL`. `WithStaleOnError(true)` keeps serving the value:
+
+```go
+cache := memoize.NewKeyed[string, *rsa.PublicKey](fetchKey,
+    memoize.WithMinimumTTL(24*time.Hour),
+    memoize.WithMaximumTTL(48*time.Hour),
+    memoize.WithMaximumErrorTTL(time.Minute),
+    memoize.WithStaleOnError(true),
+)
+```
+
+- The refresh error is still cached for its error TTL, so the source isn't
+  called again until it expires. A struggling backend is still backed off.
+- While the stale value is within `maxTTL`, callers get it instead of the
+  error.
+- Once the value passes `maxTTL`, refresh errors are returned as normal.
+- A cold miss, or a key removed by `Delete` or `Clear`, has no stale value, so
+  it returns the error.
 
 ## Cache control
 
