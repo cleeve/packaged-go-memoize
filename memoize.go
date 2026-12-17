@@ -184,7 +184,9 @@ func (m *Memoizer[K, V, P]) Len() int {
 	return len(m.entries)
 }
 
-// Extend extends the maximum usable lifetime for a cached key.
+// Extend extends the maximum usable lifetime for a cached key. For a cached
+// error holding a stale value (WithStaleOnError), it extends the stale value
+// and leaves the error's expiry alone, so retries continue as before.
 func (m *Memoizer[K, V, P]) Extend(key K, ttl time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -194,9 +196,17 @@ func (m *Memoizer[K, V, P]) Extend(key K, ttl time.Duration) error {
 		m.debugForKey("memoize.extend.miss", key, zap.Duration("ttl", ttl))
 		return ErrNotFound
 	}
-	ent.expiresAt = time.Now().Add(ttl)
+	if ent.err != nil && !ent.staleUntil.IsZero() {
+		ent.staleUntil = time.Now().Add(ttl)
+	} else {
+		ent.expiresAt = time.Now().Add(ttl)
+	}
 	m.entries[key] = ent
-	m.debugForKey("memoize.extend", key, zap.Duration("ttl", ttl), zap.Time("expires_at", ent.expiresAt))
+	m.debugForKey("memoize.extend", key,
+		zap.Duration("ttl", ttl),
+		zap.Time("expires_at", ent.expiresAt),
+		zap.Time("stale_until", ent.staleUntil),
+	)
 	return nil
 }
 
@@ -299,6 +309,11 @@ func (m *Memoizer[K, V, P]) get(key K, params P, waitForFresh bool) (V, error) {
 			zap.Time("fetched_at", ent.fetchedAt),
 			zap.Time("expires_at", ent.expiresAt),
 		)
+		if !ent.staleUntil.IsZero() {
+			// value is a stale value past its maxTTL, not the source's result.
+			var zero V
+			return zero, ent.err
+		}
 		return ent.value, ent.err
 	}
 

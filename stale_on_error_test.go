@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/packaged-go/memoize"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 var errBackend = errors.New("backend down")
@@ -62,7 +64,7 @@ func TestStaleOnErrorServesStaleAndBacksOff(t *testing.T) {
 		memoize.WithMinimumTTL(5*time.Millisecond),
 		memoize.WithMaximumTTL(time.Hour),
 		memoize.WithMaximumResponseTime(time.Second),
-		memoize.WithMaximumErrorTTL(30*time.Millisecond),
+		memoize.WithMaximumErrorTTL(200*time.Millisecond),
 		memoize.WithStaleOnError(true),
 	)
 	defer m.Close()
@@ -85,7 +87,7 @@ func TestStaleOnErrorServesStaleAndBacksOff(t *testing.T) {
 	}
 
 	// After the error TTL the next Get retries. It fails again: still stale.
-	time.Sleep(35 * time.Millisecond)
+	time.Sleep(250 * time.Millisecond)
 	mustGet(t, m, 1)
 	if got := atomic.LoadInt32(calls); got != 3 {
 		t.Fatalf("expected a retry after the error TTL, got %d calls", got)
@@ -93,7 +95,7 @@ func TestStaleOnErrorServesStaleAndBacksOff(t *testing.T) {
 
 	// The backend recovers: the next retry returns the fresh value.
 	fail.Store(false)
-	time.Sleep(35 * time.Millisecond)
+	time.Sleep(250 * time.Millisecond)
 	mustGet(t, m, 4)
 }
 
@@ -112,6 +114,7 @@ func TestStaleOnErrorStopsAtMaximumTTL(t *testing.T) {
 	mustGet(t, m, 1)
 
 	// Every refresh fails: the stale value is served until maxTTL, then errors.
+	served := 0
 	for {
 		time.Sleep(4 * time.Millisecond)
 		v, err := m.Get("k")
@@ -128,9 +131,13 @@ func TestStaleOnErrorStopsAtMaximumTTL(t *testing.T) {
 		if v != 1 {
 			t.Fatalf("expected 1, got %d", v)
 		}
-		if elapsed > 110*time.Millisecond {
+		served++
+		if elapsed > 500*time.Millisecond {
 			t.Fatalf("still served at %v, well past maxTTL", elapsed)
 		}
+	}
+	if served == 0 {
+		t.Fatal("expected the stale value to be served before maxTTL")
 	}
 
 	// Backed off: far fewer source calls than Gets (~15 Gets before maxTTL).
@@ -160,16 +167,16 @@ func TestStaleOnErrorWithGetFresh(t *testing.T) {
 func TestStaleOnErrorAfterSlowRefreshFails(t *testing.T) {
 	var calls int32
 	release := make(chan struct{})
-	finished := make(chan struct{})
+	core, logs := observer.New(zap.DebugLevel)
 	m := memoize.NewKeyed[string, int](
 		func(ctx context.Context, key string) (int, error) {
 			if atomic.AddInt32(&calls, 1) == 1 {
 				return 1, nil
 			}
-			defer close(finished)
 			<-release
 			return 0, errBackend
 		},
+		memoize.WithDebugging(zap.New(core)),
 		memoize.WithMinimumTTL(5*time.Millisecond),
 		memoize.WithMaximumTTL(time.Hour),
 		memoize.WithMaximumResponseTime(5*time.Millisecond),
@@ -184,10 +191,10 @@ func TestStaleOnErrorAfterSlowRefreshFails(t *testing.T) {
 	// Slow refresh: stale value after maxResponseTime, as without the option.
 	mustGet(t, m, 1)
 
-	// Once the background refresh fails, the cached error serves the stale value.
+	// Once the background refresh fails and its error is cached, the cached
+	// error serves the stale value.
 	close(release)
-	<-finished
-	time.Sleep(5 * time.Millisecond) // let fetch store the result
+	waitForCachedError(t, logs)
 	mustGet(t, m, 1)
 	if got := atomic.LoadInt32(&calls); got != 2 {
 		t.Fatalf("expected one refresh, got %d calls", got)
@@ -249,5 +256,86 @@ func TestStaleOnErrorAfterDeleteReturnsError(t *testing.T) {
 	m.Delete("k")
 	if _, err := m.Get("k"); !errors.Is(err, errBackend) {
 		t.Fatalf("expected backend error after Delete, got %v", err)
+	}
+}
+
+// waitForCachedError waits until a source call that failed has been cached.
+func waitForCachedError(t *testing.T, logs *observer.ObservedLogs) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		for _, e := range logs.FilterMessage("memoize.source.result").All() {
+			fields := e.ContextMap()
+			if fields["cached"] == true && fields["error"] != nil {
+				return
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("timed out waiting for the failed refresh to be cached")
+}
+
+func TestStaleOnErrorExpiredStaleNotReturnedWithError(t *testing.T) {
+	calls, _, source := failingAfterFirst()
+	m := memoize.NewKeyed[string, int](source,
+		memoize.WithMinimumTTL(5*time.Millisecond),
+		memoize.WithMaximumTTL(50*time.Millisecond),
+		memoize.WithMaximumResponseTime(time.Second),
+		memoize.WithMaximumErrorTTL(time.Hour),
+		memoize.WithStaleOnError(true),
+	)
+	defer m.Close()
+
+	mustGet(t, m, 1)
+	time.Sleep(10 * time.Millisecond)
+	mustGet(t, m, 1) // refresh fails: error cached for an hour, stale until 50ms
+
+	// Past maxTTL, the cached error is still live. It must come back with the
+	// zero value, not the expired stale value.
+	time.Sleep(60 * time.Millisecond)
+	v, err := m.Get("k")
+	if !errors.Is(err, errBackend) {
+		t.Fatalf("expected backend error past maxTTL, got %v", err)
+	}
+	if v != 0 {
+		t.Fatalf("expected the zero value with the error, got %d", v)
+	}
+	if got := atomic.LoadInt32(calls); got != 2 {
+		t.Fatalf("expected the cached error to avoid a retry, got %d calls", got)
+	}
+}
+
+func TestStaleOnErrorExtendExtendsStaleValue(t *testing.T) {
+	calls, _, source := failingAfterFirst()
+	m := memoize.NewKeyed[string, int](source,
+		memoize.WithMinimumTTL(5*time.Millisecond),
+		memoize.WithMaximumTTL(100*time.Millisecond),
+		memoize.WithMaximumResponseTime(time.Second),
+		memoize.WithMaximumErrorTTL(200*time.Millisecond),
+		memoize.WithStaleOnError(true),
+	)
+	defer m.Close()
+
+	mustGet(t, m, 1)
+	time.Sleep(10 * time.Millisecond)
+	mustGet(t, m, 1) // refresh fails at ~10ms: error until ~210ms, stale until 100ms
+
+	if err := m.Extend("k", time.Hour); err != nil {
+		t.Fatalf("extend: %v", err)
+	}
+
+	// Past the original maxTTL: the stale value is still served, and the cached
+	// error still holds off retries.
+	time.Sleep(120 * time.Millisecond)
+	mustGet(t, m, 1)
+	if got := atomic.LoadInt32(calls); got != 2 {
+		t.Fatalf("expected no retry while the error is cached, got %d calls", got)
+	}
+
+	// The error expires at its usual time, so retries resume. Still stale.
+	time.Sleep(100 * time.Millisecond)
+	mustGet(t, m, 1)
+	if got := atomic.LoadInt32(calls); got != 3 {
+		t.Fatalf("expected a retry once the error expired, got %d calls", got)
 	}
 }

@@ -176,7 +176,7 @@ cache := memoize.NewKeyed[string, *rsa.PublicKey](fetchKey,
 | --- | --- |
 | `Delete(key)` | Removes the entry for a key. An already-running fetch for that key completes but will **not** repopulate the cache. |
 | `Clear()` | Removes all entries. In-flight fetches complete but do not repopulate. |
-| `Extend(key, ttl)` | Pushes a cached key's expiry to `now + ttl`. Returns `ErrNotFound` if the key isn't cached. |
+| `Extend(key, ttl)` | Pushes a cached key's expiry to `now + ttl`. For a cached error holding a stale value (`WithStaleOnError`), it extends the stale value instead and leaves the error's expiry alone. Returns `ErrNotFound` if the key isn't cached. |
 | `Len()` | Number of entries currently held in memory (including expired ones not yet cleaned up). |
 | `Cleanup()` | Immediately evicts expired entries and timed-out call records; returns the count removed. Normally handled by the background loop. |
 | `Close()` | Cancels in-flight calls, stops background cleanup, and **waits** for source functions to return. Afterwards `Get`/`GetFresh` return `ErrClosed`. |
